@@ -22,7 +22,7 @@ import java.util.Map;
 final class CompatibilityHooks {
     private static final String TARGET = "com.ximalaya.ting.android";
     private static final String CACHE_FILE = "qomolangma_dexkit";
-    private static final String SCHEMA = "1";
+    private static final String SCHEMA = "2";
 
     enum Rule {
         COLD_SPLASH(TARGET + ".host.activity.", boolean.class, new Class<?>[0],
@@ -31,25 +31,45 @@ final class CompatibilityHooks {
                 new Class<?>[] {Activity.class}, "skip_hot_splash_for_picture_in_picture",
                 "hot_splash_skipped_for_pip"),
         RATING(TARGET + ".host.manager.appcomment.", void.class, new Class<?>[0],
-                "app_comment_last_time", "AppCommentManager");
+                "app_comment_last_time", "AppCommentManager"),
+        LISTEN_POINTS(TARGET + ".host.manager.freeListen.", void.class,
+                TARGET + ".host.xchat.model.message.ImBroadcastMessage",
+                new Class<?>[] {boolean.class}, "listenTaskType", "needOuterPush", "pointNum");
 
         final String namespace;
         final Class<?> returnType;
         final Class<?>[] parameters;
         final String[] strings;
+        final String leadingParameter;
 
         Rule(String namespace, Class<?> returnType, Class<?>[] parameters, String... strings) {
+            this(namespace, returnType, null, parameters, strings);
+        }
+
+        Rule(String namespace, Class<?> returnType, String leadingParameter, Class<?>[] parameters,
+                String... strings) {
             this.namespace = namespace;
             this.returnType = returnType;
+            this.leadingParameter = leadingParameter;
             this.parameters = parameters;
             this.strings = strings;
         }
 
-        boolean accepts(Method method) {
+        Class<?>[] parameterTypes(ClassLoader loader) throws ClassNotFoundException {
+            if (leadingParameter == null) {
+                return parameters;
+            }
+            Class<?>[] types = new Class<?>[parameters.length + 1];
+            types[0] = Class.forName(leadingParameter, false, loader);
+            System.arraycopy(parameters, 0, types, 1, parameters.length);
+            return types;
+        }
+
+        boolean accepts(Method method, Class<?>[] parameterTypes) {
             return method.getDeclaringClass().getName().startsWith(namespace)
                     && !Modifier.isStatic(method.getModifiers())
                     && method.getReturnType() == returnType
-                    && Arrays.equals(method.getParameterTypes(), parameters);
+                    && Arrays.equals(method.getParameterTypes(), parameterTypes);
         }
     }
 
@@ -71,15 +91,21 @@ final class CompatibilityHooks {
         Map<Rule, Method> found = new EnumMap<>(Rule.class);
         try (DexKitBridge bridge = DexKitBridge.create(loader, false)) {
             for (Rule rule : Rule.values()) {
+                Class<?>[] parameterTypes;
+                try {
+                    parameterTypes = rule.parameterTypes(loader);
+                } catch (ClassNotFoundException | LinkageError unavailable) {
+                    continue;
+                }
                 MethodDataList matches = bridge.findMethod(FindMethod.create()
                         .searchPackages(rule.namespace.substring(0, rule.namespace.length() - 1))
                         .matcher(MethodMatcher.create()
                                 .returnType(rule.returnType)
-                                .paramTypes(rule.parameters)
+                                .paramTypes(parameterTypes)
                                 .usingStrings(Arrays.asList(rule.strings), StringMatchType.Equals)));
                 if (matches.size() == 1) {
                     Method match = matches.get(0).getMethodInstance(loader);
-                    if (rule.accepts(match)) {
+                    if (rule.accepts(match, parameterTypes)) {
                         found.put(rule, match);
                     }
                 }
@@ -116,8 +142,9 @@ final class CompatibilityHooks {
             }
             try {
                 Class<?> owner = Class.forName(entry.substring(0, separator), false, loader);
-                Method cached = owner.getDeclaredMethod(entry.substring(separator + 1), rule.parameters);
-                if (!rule.accepts(cached)) {
+                Class<?>[] parameterTypes = rule.parameterTypes(loader);
+                Method cached = owner.getDeclaredMethod(entry.substring(separator + 1), parameterTypes);
+                if (!rule.accepts(cached, parameterTypes)) {
                     return null;
                 }
                 found.put(rule, cached);

@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.SharedPreferences;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -15,12 +16,15 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
@@ -36,9 +40,11 @@ public final class PopupControl extends XposedModule {
     private static final String PACKAGE = "com.ximalaya.ting.android";
     private static final String APP = PACKAGE + ".";
     private static final String MAIN = "host.activity.MainActivity";
+    private static final String HOME = "main.fragment.find.HomePageFragment";
     private static final String PRIVACY = "host.activity.PrivacyHintActivity";
     private static final String TAG = "XmPopupControl";
     private static final long BUILD = 10819L;
+    private static final String LISTEN_TASK_MESSAGES = "host.manager.freeListen.f";
     private static final Set<String> AD_APK_DOWNLOAD_SERVICES = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList(
                     "com.qq.e.comm.DownloadService",
@@ -92,9 +98,11 @@ public final class PopupControl extends XposedModule {
             for (Map.Entry<CompatibilityHooks.Rule, Method> entry : methods.entrySet()) {
                 CompatibilityHooks.Rule rule = entry.getKey();
                 Method matched = entry.getValue();
-                Object value = rule == CompatibilityHooks.Rule.RATING ? null : true;
+                boolean splash = rule == CompatibilityHooks.Rule.COLD_SPLASH
+                        || rule == CompatibilityHooks.Rule.FOREGROUND_SPLASH;
+                Object value = splash ? true : null;
                 hook(matched).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> value);
-                if (rule != CompatibilityHooks.Rule.RATING) {
+                if (splash) {
                     String lifecycle = rule == CompatibilityHooks.Rule.COLD_SPLASH
                             ? "onCreate" : "onActivityResumed";
                     Class<?> argument = rule == CompatibilityHooks.Rule.COLD_SPLASH
@@ -120,7 +128,12 @@ public final class PopupControl extends XposedModule {
         replace(loader, "host.manager.downloadapk.DownloadServiceManage", "b", null,
                 "Ad APK downloader startup", Context.class);
         installConsentHook(loader);
-        hideHomeRewardEntry(loader);
+        disableHomeRewardEntry(loader);
+        removeHomeCampaignTabs(loader);
+        disableHomeFeedPromotions(loader);
+        disablePlaybackPromotions(loader);
+        disableListenPointsReminders(loader);
+        disableMinePromotions(loader);
         configureBottomTabs(loader);
 
         replace(loader, PRIVACY, "g", false, "Initial sign-in suggestion");
@@ -460,25 +473,234 @@ public final class PopupControl extends XposedModule {
         hidden.setVisibility(View.GONE);
     }
 
-    private void hideHomeRewardEntry(ClassLoader loader) {
+    private void disableHomeRewardEntry(ClassLoader loader) {
         String owner = "main.manager.s";
+        skipRegistration(loader, "host.manager.play.j", "host.manager.play.j$b", owner,
+                "home reward configuration listener registration");
+        skipRegistration(loader, "opensdk.player.a", "opensdk.player.a$b", owner,
+                "home reward player connection listener registration");
+        replace(loader, owner, "a", null, "home reward configuration refresh");
+        replace(loader, owner, "j", null, "home reward resume and exposure tracking");
+        replace(loader, owner, "onConnected", null, "home reward delayed player callback");
         hookTarget(loader, owner, "b", chain -> {
-            hideRewardView(chain.getThisObject());
+            hideEntryView(viewField(chain.getThisObject(), "c"));
             return null;
         }, int.class);
+        hookTarget(loader, owner, "q", chain -> {
+            hideEntryView(viewField(chain.getThisObject(), "e"));
+            return null;
+        });
         replace(loader, owner, "p", null, "Home rewarded-video button setup");
         replace(loader, owner, "onClick", null, "Home rewarded-video click", View.class);
+        replace(loader, HOME, "aP", null, "home sign-in reward configuration");
+        replace(loader, HOME, "aX", null, "home sign-in reward animation");
+        prepareCaller(loader, HOME, "onMyResume");
         try {
-            hook(Class.forName(APP + owner, false, loader)
-                    .getDeclaredConstructor(ViewGroup.class, Context.class))
+            Constructor<?> constructor = Class.forName(APP + owner, false, loader)
+                    .getDeclaredConstructor(ViewGroup.class, Context.class);
+            deoptimize(constructor);
+            hook(constructor)
                     .setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
                         Object result = chain.proceed();
-                        hideRewardView(chain.getThisObject());
-                        Log.i(TAG, "Removed the home rewarded-video entry");
+                        hideEntryView(viewField(chain.getThisObject(), "c"));
+                        hideEntryView(viewField(chain.getThisObject(), "e"));
                         return result;
                     });
         } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
             Log.e(TAG, "Could not initialize the home reward entry filter", ex);
+        }
+        try {
+            Method animation = Class.forName("com.airbnb.lottie.LottieAnimationView", false, loader)
+                    .getDeclaredMethod("setAnimation", String.class);
+            hook(animation).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                if ("lottie/host_home_red_packet_lottie.json".equals(chain.getArg(0))) {
+                    Log.i(TAG, "Skipped home red packet animation asset load");
+                    return null;
+                }
+                return chain.proceed();
+            });
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            Log.e(TAG, "Could not resolve the home red packet animation loader", ex);
+        }
+    }
+
+    private void removeHomeCampaignTabs(ClassLoader loader) {
+        String model = "host.model.homepage.HomePageTabModel";
+        try {
+            Method itemType = method(loader, model, "getItemType");
+            Method url = method(loader, model, "getUrl");
+            Method id = method(loader, model, "getId");
+            Method activeCover = method(loader, model, "getActiveCoverPath");
+            Method inactiveCover = method(loader, model, "getUnactiveCoverPath");
+            Class<?> tabClass = itemType.getDeclaringClass();
+            hookTarget(loader, HOME, "b", chain -> {
+                List<?> tabs = (List<?>) chain.getArg(0);
+                if (tabs == null || tabs.isEmpty()) {
+                    return chain.proceed();
+                }
+                List<Object> filtered = new ArrayList<>(tabs.size());
+                for (Object tab : tabs) {
+                    if (tabClass.isInstance(tab) && "h5".equals(itemType.invoke(tab))
+                            && isHomeCampaignTab((String) url.invoke(tab), id.invoke(tab),
+                                    hasTabCover(activeCover.invoke(tab))
+                                            || hasTabCover(inactiveCover.invoke(tab)))) {
+                        continue;
+                    }
+                    filtered.add(tab);
+                }
+                if (filtered.isEmpty() || filtered.size() == tabs.size()) {
+                    Log.d(TAG, "Checked home tab configuration: " + tabs.size() + " tabs");
+                    return chain.proceed();
+                }
+                Log.i(TAG, "Removed " + (tabs.size() - filtered.size()) + " home campaign tab(s)");
+                return chain.proceed(new Object[] {filtered});
+            }, List.class);
+            prepareCaller(loader, HOME, "a", APP + HOME, List.class);
+            prepareCaller(loader, HOME + "$a", "a", Void.class);
+            prepareCaller(loader, HOME, "g");
+            prepareCaller(loader, HOME, "z");
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            Log.e(TAG, "Could not initialize the home campaign tab filter", ex);
+        }
+    }
+
+    private static boolean isHomeCampaignTab(String url, Object id, boolean hasCover) {
+        if (url == null) {
+            return false;
+        }
+        Uri route = Uri.parse(url);
+        String path = route.getPath();
+        if ("html5-97".equals(id) && "bff.xibostudy.com".equalsIgnoreCase(route.getHost())
+                && "/link".equals(path)) {
+            return true;
+        }
+        return "pages.ximalaya.com".equalsIgnoreCase(route.getHost())
+                && path != null && path.startsWith("/mkt/act/")
+                && ("html5-406".equals(id) || hasCover);
+    }
+
+    private static boolean hasTabCover(Object url) {
+        return url instanceof String && !((String) url).isEmpty();
+    }
+
+    private void disablePlaybackPromotions(ClassLoader loader) {
+        String v5 = "main.playpage.playv5.";
+        String legacy = "main.playpage.playy.YPlayFragment";
+        replace(loader, v5 + "y", "a", Collections.emptyList(),
+                "V5 playback cash reward registration", APP + v5 + "c");
+        replace(loader, legacy, "W", null, "legacy playback cash reward registration");
+
+        // These methods install only the commercial yellow bar. Playback and purchase
+        // controls are registered separately by both fragments.
+        replace(loader, v5 + "PlayV5Fragment", "aW", null, "V5 playback VIP banner registration");
+        replace(loader, legacy, "aO", null, "legacy playback VIP banner registration");
+
+        // Exclude the VIP banner business before UVE builds its shared request.
+        skipRegistration(loader, "ad.uve.a", "ad.uve.a.b", "main.a.a.b.d",
+                "playback VIP banner business registration");
+    }
+
+    private void disableListenPointsReminders(ClassLoader loader) {
+        skipRegistration(loader, "host.manager.account.m", "host.xchat.a.b", LISTEN_TASK_MESSAGES,
+                "listen points message listener registration");
+        prepareCaller(loader, LISTEN_TASK_MESSAGES, "a", Context.class);
+        try {
+            deoptimize(Class.forName(APP + LISTEN_TASK_MESSAGES, false, loader)
+                    .getDeclaredConstructor(Context.class));
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            Log.w(TAG, "Could not prepare listen points listener constructor", ex);
+        }
+
+        replace(loader, LISTEN_TASK_MESSAGES, "a", null, "listen points message processing",
+                APP + "host.xchat.model.message.ImBroadcastMessage", boolean.class);
+
+        // The persisted flag also gates the audio prompt, including in the playback process.
+        // Prevent scheduling it in the main process and ignore any flag from an older launch.
+        replace(loader, "host.manager.ak.b", "a", null, "listen points audio prompt scheduling",
+                long.class, String.class);
+        replace(loader, LISTEN_TASK_MESSAGES, "d", false, "stored listen points reminder flag");
+
+        String interactiveBox = "main.playpage.audioplaypage.components.others.c";
+        String pointsBox = APP + "main.playpage.audioplaypage.components.others.interactivebox.h";
+        try {
+            Field providers = Class.forName(APP + interactiveBox, false, loader).getDeclaredField("x");
+            providers.setAccessible(true);
+            hookTarget(loader, interactiveBox, "V", chain -> {
+                Object result = chain.proceed();
+                Map<?, ?> registered = (Map<?, ?>) providers.get(chain.getThisObject());
+                Object provider = registered == null ? null : registered.get(6);
+                if (provider != null && pointsBox.equals(provider.getClass().getName())) {
+                    registered.remove(6);
+                    Log.i(TAG, "Removed listen points interactive box provider");
+                }
+                return result;
+            });
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            Log.e(TAG, "Could not resolve listen points interactive box providers", ex);
+        }
+    }
+
+    private void skipRegistration(ClassLoader loader, String owner, String argumentType,
+            String implementation, String action) {
+        hookTarget(loader, owner, "a", chain -> {
+            Object listener = chain.getArg(0);
+            if (listener != null && (APP + implementation).equals(listener.getClass().getName())) {
+                Log.i(TAG, "Skipped " + action);
+                return null;
+            }
+            return chain.proceed();
+        }, APP + argumentType);
+    }
+
+    private void disableMinePromotions(ClassLoader loader) {
+        String manager = "main.mine.a.b";
+        String fragment = APP + "host.fragment.BaseFragment2";
+        replace(loader, "host.model.account.HomePageModelNew", "getWidgetBanner", null,
+                "My Page VIP checkout campaign data");
+        replace(loader, manager, "a", null, "My Page native ad request",
+                ViewGroup.class, ViewGroup.class, fragment);
+        replace(loader, manager, "a", null, "My Page free-listening campaign request",
+                ViewGroup.class, fragment);
+        replace(loader, manager, "a", null, "My Page free-listening campaign delivery",
+                ViewGroup.class, fragment, APP + "host.model.freelisten.MyPageDisplayInfo",
+                APP + "host.manager.freeListen.b");
+        replace(loader, manager, "a", null, "My Page welfare campaign delivery",
+                ViewGroup.class, fragment, APP + "host.model.freelisten.MyPageWelfareInfo");
+
+        try {
+            MinePagePromotions promotions = new MinePagePromotions(loader);
+            hookTarget(loader, "host.model.account.HomePageModelNew", "getServiceModule", chain -> {
+                Object module = chain.proceed();
+                promotions.filterShortcuts(module);
+                return module;
+            });
+            hookTarget(loader, "host.model.account.VipCardEntrance", "getCardInfo",
+                    chain -> promotions.filterMemberOffers((List<?>) chain.proceed()));
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            Log.e(TAG, "Could not resolve My Page campaign models", ex);
+        }
+    }
+
+    private void disableHomeFeedPromotions(ClassLoader loader) {
+        String manager = "main.fragment.find.child.staggered.i";
+        String callback = APP + "opensdk.datatrasfer.d";
+        replace(loader, manager, "A", null, "home new-user gift pendant request");
+        replace(loader, manager, "B", null, "home VIP renewal card request");
+        replace(loader, "host.manager.ad.s", "d", null, "home promotion preview");
+        prepareCaller(loader, manager, "a", boolean.class, boolean.class, boolean.class,
+                boolean.class, callback);
+        try {
+            HomeFeedPromotions promotions = new HomeFeedPromotions(loader);
+            hookTarget(loader, manager, "a", chain -> {
+                List<?> items = (List<?>) chain.getArg(1);
+                List<?> filtered = promotions.filter(items);
+                return filtered == items ? chain.proceed()
+                        : chain.proceed(new Object[] {chain.getArg(0), filtered, chain.getArg(2)});
+            }, ArrayList.class, List.class, boolean.class);
+            prepareCaller(loader, "main.fragment.find.child.staggered.RecommendFragmentStaggered",
+                    "G");
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            Log.e(TAG, "Could not initialize the home feed promotion filter", ex);
         }
     }
 
@@ -565,8 +787,7 @@ public final class PopupControl extends XposedModule {
         return (View) field.get(owner);
     }
 
-    private static void hideRewardView(Object manager) throws ReflectiveOperationException {
-        View entry = viewField(manager, "c");
+    private static void hideEntryView(View entry) {
         entry.setVisibility(View.GONE);
         entry.setOnClickListener(null);
         entry.setClickable(false);
