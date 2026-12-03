@@ -1,0 +1,10 @@
+.build/
+out/
+local.properties
+*.apk
+*.apks
+*.jks
+*.keystore
+*.p12
+*.ks
+*.log
