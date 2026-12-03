@@ -101,7 +101,9 @@ public final class PopupControl extends XposedModule {
                 boolean splash = rule == CompatibilityHooks.Rule.COLD_SPLASH
                         || rule == CompatibilityHooks.Rule.FOREGROUND_SPLASH;
                 Object value = splash ? true : null;
-                hook(matched).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> value);
+                Hooker handler = rule == CompatibilityHooks.Rule.LISTEN_REWARD_PAYLOAD
+                        ? RewardReminderMessage.FILTER_PAYLOAD : chain -> value;
+                hook(matched).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(handler);
                 if (splash) {
                     String lifecycle = rule == CompatibilityHooks.Rule.COLD_SPLASH
                             ? "onCreate" : "onActivityResumed";
@@ -133,6 +135,7 @@ public final class PopupControl extends XposedModule {
         disableHomeFeedPromotions(loader);
         disablePlaybackPromotions(loader);
         disableListenPointsReminders(loader);
+        disableListenRewardBanners(loader);
         disableMinePromotions(loader);
         configureBottomTabs(loader);
 
@@ -619,24 +622,59 @@ public final class PopupControl extends XposedModule {
         replace(loader, "host.manager.ak.b", "a", null, "listen points audio prompt scheduling",
                 long.class, String.class);
         replace(loader, LISTEN_TASK_MESSAGES, "d", false, "stored listen points reminder flag");
+    }
+
+    private void disableListenRewardBanners(ClassLoader loader) {
+        String accountManager = "host.manager.account.m";
+        hookTarget(loader, accountManager, "b", RewardReminderMessage.FILTER_PAYLOAD, String.class);
+        prepareCaller(loader, accountManager, "b",
+                APP + "host.xchat.model.message.ImBroadcastMessage", boolean.class);
+
+        // Some producers enqueue an already-built task without passing the broadcast parser.
+        String taskType = APP + "host.manager.notification.PushTask";
+        try {
+            Class<?> task = Class.forName(taskType, false, loader);
+            Field title = task.getField("c");
+            Field subtitle = task.getField("d");
+            Method businessCode = task.getMethod("b");
+            hookTarget(loader, "host.manager.notification.c", "a", chain -> {
+                Object notification = chain.getArg(0);
+                if (notification != null && RewardReminderMessage.matches(
+                        (String) title.get(notification), (String) subtitle.get(notification),
+                        (String) businessCode.invoke(notification))) {
+                    Log.i(TAG, "Skipped listen reward reminder before enqueue");
+                    return null;
+                }
+                return chain.proceed();
+            }, taskType);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            Log.e(TAG, "Could not resolve listen reward banner data", ex);
+        }
 
         String interactiveBox = "main.playpage.audioplaypage.components.others.c";
-        String pointsBox = APP + "main.playpage.audioplaypage.components.others.interactivebox.h";
+        String boxProvider = APP + "main.playpage.audioplaypage.components.others.interactivebox.";
         try {
             Field providers = Class.forName(APP + interactiveBox, false, loader).getDeclaredField("x");
             providers.setAccessible(true);
             hookTarget(loader, interactiveBox, "V", chain -> {
                 Object result = chain.proceed();
                 Map<?, ?> registered = (Map<?, ?>) providers.get(chain.getThisObject());
-                Object provider = registered == null ? null : registered.get(6);
-                if (provider != null && pointsBox.equals(provider.getClass().getName())) {
-                    registered.remove(6);
-                    Log.i(TAG, "Removed listen points interactive box provider");
+                if (registered != null) {
+                    removeRewardBox(registered, 4, boxProvider + "i");
+                    removeRewardBox(registered, 6, boxProvider + "h");
                 }
                 return result;
             });
         } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
-            Log.e(TAG, "Could not resolve listen points interactive box providers", ex);
+            Log.e(TAG, "Could not resolve listen reward interactive box providers", ex);
+        }
+    }
+
+    private static void removeRewardBox(Map<?, ?> providers, int key, String type) {
+        Object provider = providers.get(key);
+        if (provider != null && type.equals(provider.getClass().getName())) {
+            providers.remove(key);
+            Log.i(TAG, "Removed listen reward interactive box provider " + key);
         }
     }
 

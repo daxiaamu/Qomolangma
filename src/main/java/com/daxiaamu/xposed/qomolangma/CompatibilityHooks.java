@@ -22,7 +22,7 @@ import java.util.Map;
 final class CompatibilityHooks {
     private static final String TARGET = "com.ximalaya.ting.android";
     private static final String CACHE_FILE = "qomolangma_dexkit";
-    private static final String SCHEMA = "2";
+    private static final String SCHEMA = "3";
 
     enum Rule {
         COLD_SPLASH(TARGET + ".host.activity.", boolean.class, new Class<?>[0],
@@ -34,10 +34,13 @@ final class CompatibilityHooks {
                 "app_comment_last_time", "AppCommentManager"),
         LISTEN_POINTS(TARGET + ".host.manager.freeListen.", void.class,
                 TARGET + ".host.xchat.model.message.ImBroadcastMessage",
-                new Class<?>[] {boolean.class}, "listenTaskType", "needOuterPush", "pointNum");
+                new Class<?>[] {boolean.class}, "listenTaskType", "needOuterPush", "pointNum"),
+        LISTEN_REWARD_PAYLOAD(TARGET + ".host.manager.account.",
+                TARGET + ".host.manager.notification.PushTask", null, new Class<?>[] {String.class},
+                "mainTitle", "subTitle", "pushOnBright", "bizCode");
 
         final String namespace;
-        final Class<?> returnType;
+        final String returnType;
         final Class<?>[] parameters;
         final String[] strings;
         final String leadingParameter;
@@ -47,6 +50,11 @@ final class CompatibilityHooks {
         }
 
         Rule(String namespace, Class<?> returnType, String leadingParameter, Class<?>[] parameters,
+                String... strings) {
+            this(namespace, returnType.getName(), leadingParameter, parameters, strings);
+        }
+
+        Rule(String namespace, String returnType, String leadingParameter, Class<?>[] parameters,
                 String... strings) {
             this.namespace = namespace;
             this.returnType = returnType;
@@ -68,7 +76,7 @@ final class CompatibilityHooks {
         boolean accepts(Method method, Class<?>[] parameterTypes) {
             return method.getDeclaringClass().getName().startsWith(namespace)
                     && !Modifier.isStatic(method.getModifiers())
-                    && method.getReturnType() == returnType
+                    && method.getReturnType().getName().equals(returnType)
                     && Arrays.equals(method.getParameterTypes(), parameterTypes);
         }
     }
