@@ -6,14 +6,18 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
+import android.content.pm.ProviderInfo;
 import android.content.SharedPreferences;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Trace;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.widget.LinearLayout;
 
 import java.lang.reflect.Constructor;
@@ -39,9 +43,12 @@ import io.github.libxposed.api.XposedModule;
 public final class PopupControl extends XposedModule {
     private static final String PACKAGE = "com.ximalaya.ting.android";
     private static final String APP = PACKAGE + ".";
+    private static final String PLAYER_PROCESS = PACKAGE + ":player";
     private static final String MAIN = "host.activity.MainActivity";
     private static final String HOME = "main.fragment.find.HomePageFragment";
+    private static final String MINE = "main.mine.fragment.MineFragmentV9";
     private static final String PRIVACY = "host.activity.PrivacyHintActivity";
+    private static final String HOST_APPLICATION = "host.MainApplication";
     private static final String TAG = "XmPopupControl";
     private static final long BUILD = 10819L;
     private static final String LISTEN_TASK_MESSAGES = "host.manager.freeListen.f";
@@ -53,6 +60,13 @@ public final class PopupControl extends XposedModule {
                     "com.bytedance.sdk.openadsdk.downloadnew.ApiDownloadHandlerService",
                     "com.ss.android.socialbase.downloader.downloader.CSJDownloadService",
                     "com.ss.android.socialbase.downloader.downloader.CSJIndependentProcessDownloadService")));
+    private static final Set<String> STARTUP_AD_PROVIDERS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(
+                    "com.tencentmusic.ad.TMEAdsContentProvider",
+                    "com.qq.e.comm.GDTFileProvider",
+                    "com.bytedance.sdk.openadsdk.TTFileProvider",
+                    "com.bytedance.pangle.FileProvider",
+                    APP + "adsdk.external.DownloadFileProvider")));
 
     private final Set<String> loggedStartupSkips = ConcurrentHashMap.newKeySet();
 
@@ -67,7 +81,9 @@ public final class PopupControl extends XposedModule {
 
     @Override
     public void onPackageReady(PackageReadyParam ready) {
-        if (!PACKAGE.equals(ready.getPackageName()) || !PACKAGE.equals(processName)) {
+        boolean mainProcess = PACKAGE.equals(processName);
+        if (!PACKAGE.equals(ready.getPackageName())
+                || (!mainProcess && !PLAYER_PROCESS.equals(processName))) {
             return;
         }
         try {
@@ -79,8 +95,13 @@ public final class PopupControl extends XposedModule {
                     PackageInfo target = context.getPackageManager().getPackageInfo(PACKAGE, 0);
                     installed = true;
                     if (target.getLongVersionCode() == BUILD) {
-                        installHooks(context.getClassLoader());
-                    } else {
+                        ClassLoader loader = context.getClassLoader();
+                        if (mainProcess) {
+                            installHooks(loader);
+                        } else {
+                            skipPlayerAdBootstrap(loader);
+                        }
+                    } else if (mainProcess) {
                         installCompatibilityHooks(context, target);
                     }
                 }
@@ -123,6 +144,8 @@ public final class PopupControl extends XposedModule {
     }
 
     private void installHooks(ClassLoader loader) {
+        skipStartupAdBootstrap(loader);
+        skipStartupAdProviders(loader);
         removeStartupWaits(loader);
         disableRecommendationPush(loader);
         skipAdvertisingPreloads(loader);
@@ -133,10 +156,11 @@ public final class PopupControl extends XposedModule {
         disableHomeRewardEntry(loader);
         removeHomeCampaignTabs(loader);
         disableHomeFeedPromotions(loader);
+        showCachedHomeBeforeRefresh(loader);
         disablePlaybackPromotions(loader);
         disableListenPointsReminders(loader);
         disableListenRewardBanners(loader);
-        disableMinePromotions(loader);
+        installMineHooksOnEntry(loader);
         configureBottomTabs(loader);
 
         replace(loader, PRIVACY, "g", false, "Initial sign-in suggestion");
@@ -172,8 +196,6 @@ public final class PopupControl extends XposedModule {
             return null;
         }, APP + "host.model.setting.InterestCardSwitchInfo");
 
-        replace(loader, "main.mine.fragment.MineFragmentV9", "R", null,
-                "My Page satisfaction survey", APP + "main.mine.fragment.MineFragmentV9");
         replace(loader, "host.manager.appcomment.a", "d", null, "App-rating prompt");
         replace(loader, "main.mine.c.f", "a", null, "Favorites-tab rename tip",
                 View.class, Activity.class);
@@ -354,13 +376,129 @@ public final class PopupControl extends XposedModule {
                 "splash ad configuration prefetch", Activity.class);
         replace(loader, "adsdk.AdSDK", "preloadSplashAd", null,
                 "splash ad prefetch", Activity.class, APP + "adsdk.external.XmSplashAdParams");
+        replace(loader, "host.manager.ad.videoad.q", "a", null,
+                "TME reward video prefetch", String.class, String.class);
+        replace(loader, "host.manager.ad.videoad.r", "a", null,
+                "free-listen reward video prefetch", String.class, String.class);
         replace(loader, "adsdk.download.manager.XmAdApkPageInfoManager", "checkIsInstall", null,
                 "ad APK installation scan");
         replace(loader, "adsdk.download.install.XmAdOtherInstallManager", "initOpenAPPInstallList",
                 null, "ad APK installation tracking preload");
         replace(loader, "host.manager.rn.WelfareHomePreloadManager", "a", null,
                 "automatic welfare page preload");
+        replace(loader, "host.manager.ad.bw", "a", null,
+                "automatic TME ad bootstrap and audience listener", Context.class);
+        replace(loader, "host.manager.ad.bw", "a", null, "TME splash ad preload",
+                Context.class, boolean.class, String.class);
+        replace(loader, "host.fragment.ad.e", "a", null, "launcher splash ad telemetry",
+                Activity.class, Intent.class, String.class);
+        skipReactAdPrewarm(loader);
         skipFeedAdPreload(loader);
+    }
+
+    private void skipStartupAdBootstrap(ClassLoader loader) {
+        String manager = "host.manager.application.ApplicationManager";
+        String feedAds = "main.fragment.find.child.a.";
+        String recommendation = "main.fragment.find.child.staggered.RecommendFragmentStaggered";
+        ThreadLocal<Boolean> buildingRecommendation = new ThreadLocal<>();
+        hookTarget(loader, recommendation, "initUi", chain -> {
+            buildingRecommendation.set(true);
+            try {
+                return chain.proceed();
+            } finally {
+                buildingRecommendation.remove();
+            }
+        }, Bundle.class);
+        // The same SDK entry point also serves explicitly requested reward videos.
+        hookTarget(loader, "host.manager.ad.y", "c", chain -> {
+            if (Boolean.TRUE.equals(buildingRecommendation.get())) {
+                if (loggedStartupSkips.add("recommendation-ad-bootstrap")) {
+                    Log.i(TAG, "Skipped ad SDK initialization during recommendation setup");
+                }
+                return null;
+            }
+            for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+                String caller = frame.getClassName();
+                if ((APP + manager).equals(caller)
+                        || (APP + "host.fragment.ad.d").equals(caller)
+                        || (APP + "host.fragment.ad.SplashAdFragmentNew").equals(caller)) {
+                    if (loggedStartupSkips.add("ad-aggregation:" + caller)) {
+                        Log.i(TAG, "Skipped automatic ad aggregation initialization from " + caller);
+                    }
+                    return null;
+                }
+            }
+            return chain.proceed();
+        }, Context.class);
+        try {
+            Class<?> callback = Class.forName(APP + feedAds + "g", false, loader);
+            for (String owner : new String[] {"a", "b", "h"}) {
+                deoptimize(Class.forName(APP + feedAds + owner, false, loader)
+                        .getDeclaredConstructor(callback));
+            }
+            deoptimize(Class.forName(APP + feedAds + "k", false, loader)
+                    .getDeclaredConstructor(callback, int.class));
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            Log.w(TAG, "Could not prepare the recommendation ad constructors", ex);
+        }
+        prepareCaller(loader, recommendation, "initUi", Bundle.class);
+        replace(loader, manager, "precisEyeInit", null, "PrecisEye ad collection startup");
+    }
+
+    private void skipPlayerAdBootstrap(ClassLoader loader) {
+        replace(loader, "host.manager.ad.y", "e", null,
+                "player-process ad installation tracking startup", Context.class);
+        prepareCaller(loader, HOST_APPLICATION + "$11", "run");
+    }
+    private void skipReactAdPrewarm(ClassLoader loader) {
+        String bridge = "com.tencentmusic.ad.integration.react.TMEReactAdManagerModule";
+        try {
+            Class<?> context = Class.forName("com.facebook.react.bridge.ReactApplicationContext",
+                    false, loader);
+            Constructor<?> constructor = Class.forName(bridge, false, loader)
+                    .getDeclaredConstructor(context);
+            Method initialized = Class.forName("com.tencentmusic.ad.TMEAds", false, loader)
+                    .getDeclaredMethod("isInitialized");
+            hook(initialized).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+                    if (bridge.equals(frame.getClassName()) && "<init>".equals(frame.getMethodName())) {
+                        if (loggedStartupSkips.add("react-ad-bridge")) {
+                            Log.i(TAG, "Skipped implicit TME ad initialization from the React bridge");
+                        }
+                        return false;
+                    }
+                }
+                return chain.proceed();
+            });
+            deoptimize(constructor);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            Log.w(TAG, "Could not skip React ad prewarming", ex);
+        }
+    }
+
+    private void skipStartupAdProviders(ClassLoader loader) {
+        try {
+            Class<?> application = Class.forName(APP + HOST_APPLICATION, false, loader);
+            Field providerList = application.getDeclaredField("mBoundApplication_provider");
+            providerList.setAccessible(true);
+            hookTarget(loader, HOST_APPLICATION, "initProviders", chain -> {
+                Object owner = chain.getThisObject();
+                List<?> original = (List<?>) providerList.get(owner);
+                if (original != null && !original.isEmpty()) {
+                    List<Object> retained = new ArrayList<>(original);
+                    retained.removeIf(provider -> provider instanceof ProviderInfo
+                            && STARTUP_AD_PROVIDERS.contains(((ProviderInfo) provider).name));
+                    int skipped = original.size() - retained.size();
+                    if (skipped > 0) {
+                        providerList.set(owner, retained);
+                        Log.i(TAG, "Skipped " + skipped + " startup ad providers");
+                    }
+                }
+                return chain.proceed();
+            });
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            Log.w(TAG, "Could not filter startup ad providers", ex);
+        }
     }
 
     private void skipFeedAdPreload(ClassLoader loader) {
@@ -690,7 +828,25 @@ public final class PopupControl extends XposedModule {
         }, APP + argumentType);
     }
 
+    private void installMineHooksOnEntry(ClassLoader loader) {
+        AtomicBoolean installedMineHooks = new AtomicBoolean();
+        try {
+            Method onCreate = method(loader, MINE, "onCreate", Bundle.class);
+            hook(onCreate).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                if (installedMineHooks.compareAndSet(false, true)) {
+                    disableMinePromotions(loader);
+                    Log.i(TAG, "Installed My Page hooks on entry");
+                }
+                return chain.proceed();
+            });
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            Log.w(TAG, "Could not defer My Page hooks", ex);
+            disableMinePromotions(loader);
+        }
+    }
+
     private void disableMinePromotions(ClassLoader loader) {
+        replace(loader, MINE, "R", null, "My Page satisfaction survey", APP + MINE);
         String manager = "main.mine.a.b";
         String fragment = APP + "host.fragment.BaseFragment2";
         replace(loader, "host.model.account.HomePageModelNew", "getWidgetBanner", null,
@@ -739,6 +895,153 @@ public final class PopupControl extends XposedModule {
                     "G");
         } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
             Log.e(TAG, "Could not initialize the home feed promotion filter", ex);
+        }
+    }
+
+    private void showCachedHomeBeforeRefresh(ClassLoader loader) {
+        String staggered = "main.fragment.find.child.staggered.";
+        String fragment = staggered + "RecommendFragmentStaggered";
+        String manager = staggered + "i";
+        String model = "main.model.rec.RecommendModelNew";
+        String callback = APP + "opensdk.datatrasfer.d";
+        try {
+            Method load = method(loader, fragment, "loadData");
+            Method getActivity = load.getDeclaringClass().getMethod("getActivity");
+            Method getView = load.getDeclaringClass().getMethod("getView");
+            Field controller = load.getDeclaringClass().getDeclaredField("h");
+            controller.setAccessible(true);
+            Method cached = method(loader, manager, "j");
+            Method headers = method(loader, model, "getHeader");
+            Method body = method(loader, model, "getBody");
+            Method refresh = method(loader, manager, "a", boolean.class, boolean.class,
+                    boolean.class, boolean.class, callback);
+            ThreadLocal<View> firstCachedLoad = new ThreadLocal<>();
+            hook(refresh).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                View view = firstCachedLoad.get();
+                if (view == null || !Boolean.FALSE.equals(chain.getArg(0))
+                        || !Boolean.FALSE.equals(chain.getArg(1))
+                        || !Boolean.TRUE.equals(chain.getArg(2))
+                        || !Boolean.FALSE.equals(chain.getArg(3)) || chain.getArg(4) != null) {
+                    return chain.proceed();
+                }
+                if (!view.getViewTreeObserver().isAlive()) {
+                    return chain.proceed();
+                }
+                Object receiver = chain.getThisObject();
+                firstCachedLoad.remove();
+                new AfterHomeDraw(view, () -> {
+                    Trace.beginSection("Qomolangma: initial home refresh");
+                    try {
+                        refresh.invoke(receiver, false, false, true, false, null);
+                    } catch (ReflectiveOperationException | RuntimeException ex) {
+                        Log.w(TAG, "Could not run the deferred home refresh", ex);
+                    } finally {
+                        Trace.endSection();
+                    }
+                }).schedule();
+                Log.i(TAG, "Scheduled the initial home refresh after cached content");
+                return null;
+            });
+            hook(load).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(new Hooker() {
+                private boolean checked;
+
+                @Override
+                public Object intercept(Chain chain) throws Throwable {
+                    if (checked || Looper.myLooper() != Looper.getMainLooper()) {
+                        return chain.proceed();
+                    }
+                    checked = true;
+                    Object owner = chain.getThisObject();
+                    Activity activity = (Activity) getActivity.invoke(owner);
+                    Intent launch = activity == null ? null : activity.getIntent();
+                    if (launch == null || !Intent.ACTION_MAIN.equals(launch.getAction())
+                            || !launch.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+                        return chain.proceed();
+                    }
+                    Object snapshot = cached.invoke(controller.get(owner));
+                    View view = (View) getView.invoke(owner);
+                    boolean usable = view != null && snapshot != null
+                            && itemCount(headers.invoke(snapshot)) + itemCount(body.invoke(snapshot)) >= 5;
+                    Log.i(TAG, usable ? "Home is binding the application-preloaded cache"
+                            : "Home is using the original cache-miss path");
+                    Trace.beginSection(usable ? "Qomolangma: bind cached home"
+                            : "Qomolangma: home without ready cache");
+                    if (usable) {
+                        firstCachedLoad.set(view);
+                    }
+                    try {
+                        return chain.proceed();
+                    } finally {
+                        firstCachedLoad.remove();
+                        Trace.endSection();
+                    }
+                }
+            });
+            // ART may inline the default-argument bridge into the fragment.
+            prepareCaller(loader, fragment, "loadData");
+            prepareCaller(loader, manager, "a", boolean.class, boolean.class, boolean.class,
+                    callback);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            Log.w(TAG, "Could not configure cache-first home refresh", ex);
+        }
+    }
+
+    private static int itemCount(Object items) {
+        return items instanceof List ? ((List<?>) items).size() : 0;
+    }
+
+    private static final class AfterHomeDraw implements ViewTreeObserver.OnDrawListener, Runnable {
+        private static final long DRAW_TIMEOUT_MS = 1000;
+
+        private final Handler handler = new Handler(Looper.getMainLooper());
+        private final View view;
+        private final Runnable refresh;
+        private boolean drawScheduled;
+        private boolean drawFinished;
+        private boolean finished;
+
+        AfterHomeDraw(View view, Runnable refresh) {
+            this.view = view;
+            this.refresh = refresh;
+        }
+
+        void schedule() {
+            view.getViewTreeObserver().addOnDrawListener(this);
+            handler.postDelayed(this, DRAW_TIMEOUT_MS);
+        }
+
+        @Override
+        public void onDraw() {
+            if (drawScheduled || !view.isShown()) {
+                return;
+            }
+            drawScheduled = true;
+            if (Build.VERSION.SDK_INT >= 29 && view.isHardwareAccelerated()) {
+                view.getViewTreeObserver().registerFrameCommitCallback(() -> handler.post(this::afterDraw));
+            } else {
+                handler.post(this::afterDraw);
+            }
+        }
+
+        private void afterDraw() {
+            drawFinished = true;
+            run();
+        }
+
+        @Override
+        public void run() {
+            if (finished) {
+                return;
+            }
+            finished = true;
+            handler.removeCallbacks(this);
+            ViewTreeObserver observer = view.getViewTreeObserver();
+            if (observer.isAlive()) {
+                observer.removeOnDrawListener(this);
+            }
+            Log.i(TAG, drawFinished ? "Cached home draw finished; resuming the initial refresh"
+                    : "Home draw wait expired; resuming the initial refresh");
+            refresh.run();
         }
     }
 
